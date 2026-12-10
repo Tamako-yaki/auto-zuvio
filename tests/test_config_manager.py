@@ -136,5 +136,43 @@ lng = 120.456
             mock_save.assert_called_once()
 
 
+
+    def test_get_monitor_settings_defaults(self):
+        """Monitor settings fall back to defaults when the section is missing"""
+        settings = self.config_manager.get_monitor_settings()
+
+        self.assertEqual(settings, {
+            'session_refresh_minutes': 20,
+            'course_refresh_minutes': 60,
+            'max_checkin_attempts': 3,
+        })
+
+    def test_get_monitor_settings_from_file(self):
+        """Monitor settings are read from the [monitor] section"""
+        with open(self.temp_file.name, 'w', encoding='utf-8') as f:
+            f.write("[monitor]\nsession_refresh_minutes = 10\ncourse_refresh_minutes = 30\nmax_checkin_attempts = 5\n")
+
+        self.config_manager.load_config()
+        settings = self.config_manager.get_monitor_settings()
+
+        self.assertEqual(settings, {
+            'session_refresh_minutes': 10,
+            'course_refresh_minutes': 30,
+            'max_checkin_attempts': 5,
+        })
+
+    def test_get_monitor_settings_invalid_values_fall_back(self):
+        """Invalid or non-positive values do not break the monitor"""
+        with open(self.temp_file.name, 'w', encoding='utf-8') as f:
+            f.write("[monitor]\nsession_refresh_minutes = abc\ncourse_refresh_minutes = 0\n")
+
+        self.config_manager.load_config()
+        settings = self.config_manager.get_monitor_settings()
+
+        self.assertEqual(settings['session_refresh_minutes'], 20)
+        self.assertEqual(settings['course_refresh_minutes'], 60)
+        self.assertEqual(settings['max_checkin_attempts'], 3)
+
+
 if __name__ == '__main__':
     unittest.main()

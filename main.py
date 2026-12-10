@@ -30,6 +30,18 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# HTML markers Zuvio returns when the session is no longer valid.
+LOGIN_PAGE_MARKERS = (
+    b'submitLogin',
+    b'name="password"',
+    b'id="password"',
+    b'irs.zuvio.com.tw/irs/login',
+)
+
+
+class SessionExpiredError(Exception):
+    """Raised when Zuvio answers with a login page instead of the requested data."""
+
 
 @dataclass
 class UserCredentials:
@@ -102,6 +114,35 @@ class ConfigManager:
         self.config['user']['password'] = credentials.password
         self.save_config()
     
+    def get_monitor_settings(self) -> Dict[str, int]:
+        """Get long-running monitor settings, falling back to safe defaults"""
+        defaults = {
+            'session_refresh_minutes': 20,
+            'course_refresh_minutes': 60,
+            'max_checkin_attempts': 3,
+        }
+
+        if 'monitor' not in self.config.sections():
+            return defaults
+
+        section = self.config['monitor']
+        settings: Dict[str, int] = {}
+
+        for key, default in defaults.items():
+            try:
+                value = int(section.get(key, str(default)))
+            except (TypeError, ValueError):
+                logger.warning(f"設定值無效，使用預設值 {key}={default}")
+                value = default
+
+            if value <= 0:
+                logger.warning(f"設定值必須大於 0，使用預設值 {key}={default}")
+                value = default
+
+            settings[key] = value
+
+        return settings
+
     def get_location(self) -> Optional[Location]:
         """Get location information"""
         if 'location' not in self.config.sections():
@@ -211,25 +252,54 @@ class CourseService:
             logger.error(f"解析課程資料失敗: {e}")
             return None
     
+    def _looks_logged_out(self, content: bytes, final_url: str = '') -> bool:
+        """Check whether Zuvio answered with a login page instead of the rollcall page"""
+        if 'login' in str(final_url).lower():
+            return True
+        return any(marker in content for marker in LOGIN_PAGE_MARKERS)
+
     def check_rollcall_availability(self, course_id: str) -> Optional[str]:
-        """Check if course has rollcall available"""
+        """Get the open rollcall id for a course
+
+        Returns None when no rollcall is currently open. Raises
+        SessionExpiredError when Zuvio requires a fresh login, so the caller can
+        renew the session instead of silently waiting forever.
+        """
         try:
             url = f"https://irs.zuvio.com.tw/student5/irs/rollcall/{course_id}"
-            
+
             response = self.session.get(url)
+        except requests.RequestException as e:
+            logger.error(f"檢查簽到可用性請求失敗 (課程ID: {course_id}): {e}")
+            return None
+        except Exception as e:
+            logger.error(f"檢查簽到可用性失敗 (課程ID: {course_id}): {e}")
+            return None
+
+        if response.status_code in (401, 403):
+            raise SessionExpiredError(f"HTTP {response.status_code}")
+
+        try:
             response.raise_for_status()
-            
-            soup = BeautifulSoup(response.content, 'html.parser')
+
+            content = response.content
+
+            if self._looks_logged_out(content, getattr(response, 'url', '') or ''):
+                raise SessionExpiredError("簽到頁面被導向登入頁")
+
+            soup = BeautifulSoup(content, 'html.parser')
             scripts = soup.find_all("script", string=re.compile("var rollcall_id = '(.*?)';"))
-            
+
             if not scripts:
                 return None
-            
+
             script_content = str(scripts[0])
             rollcall_id = script_content.split("var rollcall_id = '")[1].split("';")[0]
-            
+
             return rollcall_id if rollcall_id else None
-            
+
+        except SessionExpiredError:
+            raise
         except Exception as e:
             logger.error(f"檢查簽到可用性失敗 (課程ID: {course_id}): {e}")
             return None
@@ -277,6 +347,140 @@ class ZuvioAutoChecker:
         self.auth_service = AuthService()
         self.course_service = None
         self.running = True
+
+        # Runtime state needed to keep a single process working across many rollcalls
+        self.credentials: Optional[UserCredentials] = None
+        self.auth_token: Optional[AuthToken] = None
+        self.location: Optional[Location] = None
+        self.courses: List[Dict] = []
+        # course_id -> rollcall_id already checked in, so the same rollcall is
+        # never signed twice while a later rollcall is still picked up
+        self.handled_rollcalls: Dict[str, str] = {}
+        # (course_id, rollcall_id) -> failed attempts
+        self.failed_attempts: Dict[Tuple[str, str], int] = {}
+
+        self.max_checkin_attempts = 3
+        self.session_refresh_seconds = 20 * 60
+        self.course_refresh_seconds = 60 * 60
+        self.last_session_refresh = 0.0
+        self.last_course_refresh = 0.0
+
+        # Cooldown between login attempts, so a rejected login never turns into a
+        # burst of requests against Zuvio
+        self.relogin_backoff = self.RELOGIN_BACKOFF_INITIAL
+        self.next_relogin_at = 0.0
+
+    RELOGIN_BACKOFF_INITIAL = 30
+    RELOGIN_BACKOFF_MAX = 900
+
+    def apply_monitor_settings(self) -> None:
+        """Apply monitor settings from config.ini"""
+        try:
+            settings = self.config_manager.get_monitor_settings()
+            self.session_refresh_seconds = int(settings['session_refresh_minutes']) * 60
+            self.course_refresh_seconds = int(settings['course_refresh_minutes']) * 60
+            self.max_checkin_attempts = int(settings['max_checkin_attempts'])
+        except (AttributeError, KeyError, TypeError, ValueError) as e:
+            logger.warning(f"讀取監控設定失敗，使用預設值: {e}")
+
+    def relogin(self) -> bool:
+        """Log in again so a long-running process keeps a valid session"""
+        if not self.credentials:
+            logger.error("缺少帳號密碼，無法重新登入")
+            return False
+
+        now = time.time()
+        if now < self.next_relogin_at:
+            # Logged at debug level: this runs on every poll while cooling down
+            logger.debug(f"重新登入冷卻中，{int(self.next_relogin_at - now) + 1} 秒後再試")
+            return False
+
+        logger.info("重新登入以更新認證資訊...")
+        auth_token = self.auth_service.login(self.credentials)
+        self.last_session_refresh = time.time()
+
+        if not auth_token:
+            self.increase_relogin_backoff()
+            logger.error(f"重新登入失敗，{self.relogin_backoff} 秒後再試")
+            return False
+
+        self.auth_token = auth_token
+        # Even a successful login is rate limited: if the session is still asked
+        # for right afterwards, retrying on every poll would flood the login page
+        self.next_relogin_at = time.time() + self.relogin_backoff
+        # Force a course list refresh with the new token
+        self.last_course_refresh = 0.0
+        logger.info("重新登入成功，繼續監控簽到")
+        return True
+
+    def note_session_healthy(self) -> None:
+        """Reset the login cooldown after a successful Zuvio page read"""
+        self.relogin_backoff = self.RELOGIN_BACKOFF_INITIAL
+        self.next_relogin_at = 0.0
+
+    def increase_relogin_backoff(self) -> None:
+        """Slow down login retries while Zuvio keeps rejecting the session"""
+        self.relogin_backoff = min(self.relogin_backoff * 2, self.RELOGIN_BACKOFF_MAX)
+        self.next_relogin_at = time.time() + self.relogin_backoff
+
+    def refresh_session_if_due(self) -> None:
+        """Periodically renew the login session"""
+        if self.session_refresh_seconds <= 0:
+            return
+        if time.time() - self.last_session_refresh < self.session_refresh_seconds:
+            return
+
+        logger.info("定期更新登入狀態，避免長時間執行後認證失效")
+        # Mark as done first: relogin may refuse while cooling down, and this must
+        # not turn into a retry on every poll
+        self.last_session_refresh = time.time()
+        self.relogin()
+
+    def refresh_courses_if_due(self) -> None:
+        """Periodically refresh the course list"""
+        if self.course_refresh_seconds <= 0:
+            return
+        if time.time() - self.last_course_refresh < self.course_refresh_seconds:
+            return
+
+        self.last_course_refresh = time.time()
+        logger.info("定期更新課程清單...")
+
+        courses = self.course_service.get_courses(self.auth_token)
+        if not courses:
+            logger.warning("無法更新課程清單，嘗試重新登入")
+            if self.relogin():
+                courses = self.course_service.get_courses(self.auth_token)
+
+        if courses:
+            self.courses = courses
+            logger.info(f"課程清單已更新，共 {len(courses)} 門課程")
+
+    def safe_check_rollcall(self, course_id: str) -> Optional[str]:
+        """Read rollcall state, renewing the session once when it has expired"""
+        try:
+            rollcall_id = self.course_service.check_rollcall_availability(course_id)
+        except SessionExpiredError:
+            logger.warning("登入狀態已失效，嘗試重新登入")
+            if not self.relogin():
+                return None
+
+            try:
+                rollcall_id = self.course_service.check_rollcall_availability(course_id)
+            except SessionExpiredError as e:
+                # A fresh login did not help: slow down instead of hammering Zuvio
+                self.increase_relogin_backoff()
+                logger.error(f"重新登入後仍無法讀取簽到頁面 (課程ID: {course_id}): {e}")
+                return None
+            except requests.RequestException as e:
+                logger.error(f"重新登入後仍無法讀取簽到頁面 (課程ID: {course_id}): {e}")
+                return None
+        except requests.RequestException as e:
+            logger.error(f"檢查簽到可用性時發生網路錯誤 (課程ID: {course_id}): {e}")
+            return None
+
+        self.note_session_healthy()
+        return rollcall_id
     
     def setup_user_credentials(self) -> UserCredentials:
         """Setup user credentials"""
@@ -359,43 +563,75 @@ class ZuvioAutoChecker:
             print(f"{course['course_name']} - {course['teacher_name']}")
     
     def run_checkin_loop(self, auth_token: AuthToken, courses: List[Dict], location: Location) -> None:
-        """Execute check-in loop"""
-        already_checked = []
-        
+        """Execute check-in loop
+
+        The loop is designed to stay alive for days: a checked rollcall is only
+        remembered by its rollcall id, so the next rollcall of the same course
+        is still signed, and the login session is renewed automatically.
+        """
+        self.auth_token = auth_token
+        self.location = location
+        self.courses = list(courses)
+        self.handled_rollcalls = {}
+        self.failed_attempts = {}
+        self.last_session_refresh = time.time()
+        self.last_course_refresh = time.time()
+
         while self.running:
+            self.refresh_session_if_due()
+            self.refresh_courses_if_due()
+
             has_course_available = False
-            
-            for course in courses:
-                if course in already_checked:
+
+            for course in self.courses:
+                if not self.running:
+                    break
+
+                course_id = course['course_id']
+                rollcall_id = self.safe_check_rollcall(course_id)
+
+                if rollcall_id is None:
+                    # No rollcall open (or a transient error); keep polling.
                     continue
-                
-                rollcall_id = self.course_service.check_rollcall_availability(course['course_id'])
-                
-                if rollcall_id:
+
+                if self.handled_rollcalls.get(course_id) == rollcall_id:
+                    # This exact rollcall was already handled; wait for the next one.
                     has_course_available = True
-                    logger.info(f"偵測到簽到 (課程ID: {course['course_id']})，等待 5 秒後確認")
-                    time.sleep(5)
+                    continue
 
-                    # Confirm the same rollcall is still open before checking in.
-                    current_rollcall_id = self.course_service.check_rollcall_availability(course['course_id'])
-                    if current_rollcall_id != rollcall_id:
-                        print(f"{course['course_name']} - 簽到已關閉或變更，略過此次簽到")
-                        continue
+                has_course_available = True
 
-                    success, message = self.course_service.perform_checkin(
-                        auth_token, rollcall_id, location
-                    )
-                    
-                    print(f"{course['course_name']} - {message}")
-                    
-                    # Only stop monitoring a course after a successful check-in.
-                    if success:
-                        already_checked.append(course)
-            
+                attempt_key = (course_id, rollcall_id)
+                attempts = self.failed_attempts.get(attempt_key, 0)
+                if attempts >= self.max_checkin_attempts:
+                    # Give up on this rollcall only, a later rollcall is still handled.
+                    continue
+
+                logger.info(f"偵測到簽到 (課程ID: {course_id})，等待 5 秒後確認")
+                time.sleep(5)
+
+                # Confirm the same rollcall is still open before checking in.
+                current_rollcall_id = self.safe_check_rollcall(course_id)
+                if current_rollcall_id != rollcall_id:
+                    print(f"{course['course_name']} - 簽到已關閉或變更，略過此次簽到")
+                    continue
+
+                success, message = self.course_service.perform_checkin(
+                    self.auth_token, rollcall_id, self.location
+                )
+
+                print(f"{course['course_name']} - {message}")
+
+                if success:
+                    self.handled_rollcalls[course_id] = rollcall_id
+                    self.failed_attempts.pop(attempt_key, None)
+                else:
+                    self.failed_attempts[attempt_key] = attempts + 1
+
             if not has_course_available:
                 current_time = datetime.now().strftime('%H:%M:%S')
                 print(f"{current_time} 尚未有課程開放簽到", end='\r')
-            
+
             # Random wait 1-5 seconds
             time.sleep(random.randint(1, 5))
     
@@ -403,18 +639,24 @@ class ZuvioAutoChecker:
         """Execute main program"""
         try:
             logger.info("啟動 Zuvio 自動簽到系統")
-            
+
+            # Load long-running monitor settings (session/course refresh intervals)
+            self.apply_monitor_settings()
+
             # Setup user credentials
             credentials = self.setup_user_credentials()
+            self.credentials = credentials
             
             # Test login first, then proceed with subsequent setup after confirmation
             auth_token = self.test_login_and_setup(credentials)
             if not auth_token:
                 print("登入測試失敗，程式結束")
                 return
+            self.auth_token = auth_token
             
             # After successful login, setup location information
             location = self.setup_location()
+            self.location = location
             
             # Initialize course service
             self.course_service = CourseService(self.auth_service.session)
@@ -424,6 +666,7 @@ class ZuvioAutoChecker:
             if not courses:
                 print("無法取得課程資料")
                 return
+            self.courses = courses
             
             # Display course list
             self.display_courses(courses)

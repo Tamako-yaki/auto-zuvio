@@ -10,7 +10,7 @@ import os
 # Add parent directory to path to import main module
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from main import CourseService, AuthToken, Location
+from main import CourseService, AuthToken, Location, SessionExpiredError
 
 
 class TestCourseService(unittest.TestCase):
@@ -129,6 +129,29 @@ class TestCourseService(unittest.TestCase):
         
         self.assertIsNone(result)
     
+    def test_check_rollcall_availability_login_page_raises_session_expired(self):
+        """A redirected login page means the session expired, not 'no rollcall'"""
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.raise_for_status.return_value = None
+        mock_response.url = 'https://irs.zuvio.com.tw/irs/login'
+        mock_response.content = b'<html><body><form id="submitLogin"></form></body></html>'
+
+        self.mock_session.get.return_value = mock_response
+
+        with self.assertRaises(SessionExpiredError):
+            self.course_service.check_rollcall_availability('course1')
+
+    def test_check_rollcall_availability_unauthorized_raises_session_expired(self):
+        """HTTP 401/403 means the session expired"""
+        mock_response = MagicMock()
+        mock_response.status_code = 403
+
+        self.mock_session.get.return_value = mock_response
+
+        with self.assertRaises(SessionExpiredError):
+            self.course_service.check_rollcall_availability('course1')
+
     def test_check_rollcall_availability_exception(self):
         """Test rollcall availability check with exception"""
         self.mock_session.get.side_effect = Exception("Network error")
@@ -178,7 +201,8 @@ class TestCourseService(unittest.TestCase):
     
     def test_perform_checkin_request_exception(self):
         """Test check-in with request exception"""
-        self.mock_session.post.side_effect = Exception("Network error")
+        import requests
+        self.mock_session.post.side_effect = requests.RequestException("Network error")
         
         with patch('main.logger') as mock_logger:
             success, message = self.course_service.perform_checkin(

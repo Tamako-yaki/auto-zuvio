@@ -27,7 +27,7 @@ class TestUserCredentials(unittest.TestCase):
             result = credentials.email
             
             self.assertEqual(result, "test@example.com")
-            mock_logger.info.assert_called_once_with("Using complete email address: test@example.com")
+            mock_logger.info.assert_called_once_with("使用完整 mail：test@example.com")
     
     def test_email_property_with_username_only(self):
         """Test email property when account is just username"""
@@ -54,7 +54,7 @@ class TestUserCredentials(unittest.TestCase):
             result = credentials.email
             
             self.assertEqual(result, "student@ntu.edu.tw")
-            mock_logger.info.assert_called_once_with("Using complete email address: student@ntu.edu.tw")
+            mock_logger.info.assert_called_once_with("使用完整 mail：student@ntu.edu.tw")
     
     def test_email_property_with_empty_account(self):
         """Test email property with empty account"""
